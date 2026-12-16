@@ -100,6 +100,19 @@ time + its `--user-data-dir` argv token; the reaper walks every served home and 
 `browser_tool.py` and `browser_tool_install.py` are frozen old-updater stubs only (see their
 docstrings); never grow them.
 
+**A browser Hermes launches must not outlive the Hermes process.** A throwaway launch also gets a
+watcher (`browser/chrome_watchdog.py`, one small process per session) that SIGTERMs the browser's
+group when the owning process is gone — SIGKILL included. `PR_SET_PDEATHSIG` is wrong here: Linux
+fires it when the *parent thread* exits, and each tool call runs on a short-lived worker thread, so
+it would kill the browser at the end of the call that opened it. Hand-launched headless Chrome (a
+skill recipe's `google-chrome --headless --user-data-dir=chrome-<port> &`) has no owner at all:
+`browser/scratch_reaper.py` reaps only browsers under a profile `cache/scratch` that are headless,
+have an explicit debug port with no ESTABLISHED connection, and whose parent is gone
+(init/`systemd --user`) past a grace period, then deletes their stale `chrome-<port>` dirs. It runs
+from `browser_exec`, the browser janitor/atexit, and the gateway's hourly housekeeping. New
+verification recipes launch through `scripts/chrome_scratch.py`, which owns the browser for one
+command; never document `google-chrome … &`.
+
 ## Backends and providers inside tools/
 
 Several tools front pluggable backends: terminal environments in `terminal_backends/` (local,

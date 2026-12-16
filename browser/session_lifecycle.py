@@ -654,15 +654,18 @@ def emergency_cleanup_all_sessions() -> None:
 
 def reap_orphaned_browser_sessions() -> int:
     """Stop Chromium / ``lightpanda serve`` processes whose owning Hermes process is gone (Chromium: in every
-    profile this process serves, incl. each live session's owning home)."""
+    profile this process serves, incl. each live session's owning home), and hand-launched headless Chrome
+    left under a profile ``cache/scratch`` (``browser/scratch_reaper.py``)."""
     from browser.launcher import reap_orphaned_browsers
     from browser.lightpanda import reap_orphaned_lightpanda
+    from browser.scratch_reaper import reap_scratch_chromium
     bs = _bs()
     with bs._cleanup_lock:
         session_homes = list(bs._session_owner_homes.values())
     reaped = 0
     for name, reap in (("lightpanda", reap_orphaned_lightpanda),
-                       ("chromium", lambda: reap_orphaned_browsers(session_homes))):
+                       ("chromium", lambda: reap_orphaned_browsers(session_homes)),
+                       ("scratch chromium", lambda: reap_scratch_chromium(session_homes).reaped_count)):
         try:
             reaped += reap()
         except OSError as exc:

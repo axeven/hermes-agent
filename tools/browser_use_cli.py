@@ -841,6 +841,32 @@ def _take_real_profile_note(route_key: str) -> dict:
     return {"real_profile_unavailable": _real_profile_fallback[route_key]}
 
 
+_SCRATCH_SWEEP_INTERVAL_S = 60.0
+_last_scratch_sweep = 0.0
+
+
+def _sweep_scratch_browsers() -> None:
+    """Reap headless Chromium a finished verification left behind under a profile ``cache/scratch``.
+
+    The browser this tool drives is launcher-owned (records + leases + janitor); this sweep covers the
+    other kind, a ``google-chrome --headless --user-data-dir=chrome-<port> &`` an agent terminal ran
+    from a skill recipe and never stopped. Debounced, because a sweep walks the process table.
+    """
+    global _last_scratch_sweep
+    now = time.monotonic()
+    if now - _last_scratch_sweep < _SCRATCH_SWEEP_INTERVAL_S:
+        return
+    _last_scratch_sweep = now
+    try:
+        from browser.scratch_reaper import reap_scratch_chromium
+        report = reap_scratch_chromium([str(get_hermes_home())])
+        if report.reaped_count or report.removed_dirs:
+            logger.info("browser_exec: reaped %d unused scratch Chromium (%d profile dirs, %.0f MB)",
+                        report.reaped_count, len(report.removed_dirs), report.freed_bytes / 1_048_576)
+    except Exception as exc:  # health: allow BLE001 -- housekeeping must never fail a browser call
+        logger.debug("browser_exec: scratch browser sweep failed: %s", exc)
+
+
 def _no_code_error(code: str) -> Optional[str]:
     if not code or not code.strip():
         return ("No code provided. Pass Python that uses the pre-imported helpers, e.g. "
@@ -872,6 +898,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if not cmd:
         return tool_error("browser-harness is missing from Hermes's Python environment. "
                           "Run `hermes update` to re-sync it.")
+
+    _sweep_scratch_browsers()  # leftovers of an earlier hand-launched Chrome, never this call's browser
 
     env = _base_subprocess_env()
     if session:
