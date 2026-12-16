@@ -89,6 +89,11 @@ class LaunchedBrowser:
 
 _browsers: dict[str, LaunchedBrowser] = {}
 _procs: dict[str, subprocess.Popen] = {}
+# One watcher process per owned launch (see _spawn_watchdog): it kills the browser when THIS process
+# dies, so a SIGKILLed owner cannot leave a Chromium reparented to systemd --user.
+_watchdogs: dict[str, subprocess.Popen] = {}
+# Watchers whose browser was replaced/forgotten: still running until Chrome exits, reaped on the next poll.
+_retired_watchdogs: list[subprocess.Popen] = []
 _launching: dict[int, LaunchedBrowser] = {}  # pid -> a spawned Chromium still in its readiness wait
 _key_locks: dict[str, threading.Lock] = {}
 _lock = threading.RLock()
@@ -433,6 +438,59 @@ def _spawn(argv: list[str], env: dict, user_data_dir: str) -> subprocess.Popen:
                                 **_spawn_kwargs())
 
 
+def _watchdog_available() -> bool:
+    """A separate watcher process is how a browser outlives its tool call but not its owner.
+
+    ``PR_SET_PDEATHSIG`` is deliberately NOT used: Linux delivers it when the *parent thread* exits,
+    and each tool call runs on a short-lived worker thread (``agent/tool_executor.py``), which would
+    kill the browser at the end of the call that opened it. The watcher polls this process's pid +
+    start time (process-level, immune to pid reuse) instead.
+    """
+    return os.name == "posix" and sys.platform.startswith("linux") and bool(sys.executable)
+
+
+def _spawn_watchdog(key: str, browser: LaunchedBrowser) -> None:
+    """Have a watcher SIGTERM ``browser``'s process group if this process dies (SIGKILL included).
+
+    Throwaway (per-process, per-key) profiles only: a shared persistent profile is one Chromium that
+    several Hermes processes attach to and hand over, so it must outlive this one -- its launch record
+    and leases decide which holder stops it last (:func:`_last_holder_out`).
+    """
+    if not browser.owned or not browser.ephemeral or not browser.pid or not _watchdog_available():
+        return
+    script = Path(__file__).with_name("browser_chrome_watchdog.py")
+    me = os.getpid()
+    my_start, child_start = _start_time(me), browser.start_time
+    if my_start is None or child_start is None or not script.is_file():
+        return
+    with _lock:
+        _reap_watchdogs_locked()
+        old = _watchdogs.pop(key, None)
+        if old is not None:
+            _retired_watchdogs.append(old)  # the browser it watched was replaced: it exits on its own
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", str(script), str(me), str(my_start),
+                 str(browser.pid), str(child_start)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,  # survive a group-wide SIGTERM long enough to tear Chrome down
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("browser: could not start the owner watchdog for pid %s: %s", browser.pid, exc)
+            return
+        _watchdogs[key] = proc
+
+
+def _reap_watchdogs_locked() -> None:
+    """Drop watchers that already exited (a <1 MB zombie each, reaped on the next pass over them)."""
+    for key, proc in list(_watchdogs.items()):
+        if proc.poll() is not None:
+            _watchdogs.pop(key, None)
+    for proc in list(_retired_watchdogs):
+        if proc.poll() is not None:
+            _retired_watchdogs.remove(proc)
+
+
 def _attach_running(key: str, user_data_dir: str, home_key: str) -> Optional[LaunchedBrowser]:
     """The live Chromium already on shared profile ``user_data_dir``, leased (caller holds its lock)."""
     running = running_instance(user_data_dir)
@@ -639,6 +697,7 @@ def _launch_owned(key: str, executable: str, udd: str, *, ephemeral: bool, packa
         _launching.pop(proc.pid, None)
         _browsers[key] = browser
         _procs[key] = proc
+    _spawn_watchdog(key, browser)
     logger.info("browser: launched Chromium pid %s for %s (port %s)", proc.pid, key, found[0])
     return browser, None
 
@@ -720,6 +779,9 @@ def _forget(key: str, browser: LaunchedBrowser, *, drop_record: bool = True) -> 
     if _browsers.get(key) is browser:  # a replacement registered since is not this browser's to drop
         _browsers.pop(key)
         proc = _procs.pop(key, None)
+        watchdog = _watchdogs.pop(key, None)
+        if watchdog is not None:
+            _retired_watchdogs.append(watchdog)  # exits by itself once its Chrome is gone
     if proc is not None and heir is not None:
         _procs.setdefault(heir, proc)  # the heir stops (and reaps) it when it is the last one out
         proc = None
@@ -1139,6 +1201,8 @@ def reap_orphaned_browsers(homes=()) -> int:
     are read by path); returns the count. A pid is signalled only after its start time AND its
     ``--user-data-dir`` argv token match the record. Throwaway profiles of owners that are gone go too."""
     reaped = _reap_shared_profiles()
+    with _lock:
+        _reap_watchdogs_locked()
     for home in sorted(_served_home_keys(homes)):
         reaped += _reap_home(home)
         _reclaim_throwaway_dirs(home)

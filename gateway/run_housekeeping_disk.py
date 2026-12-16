@@ -42,6 +42,27 @@ def housekeeping_media_caches() -> None:
         _housekeeping_chore(f"{cache_name} cache cleanup", _one)
 
 
+def housekeeping_scratch_browsers() -> None:
+    """Hourly: reap headless Chrome a terminal recipe launched under a profile's ``cache/scratch``.
+
+    The browser tool's own Chromium is launcher-owned and reaped by the browser janitor; this is the
+    other kind (``google-chrome --headless --user-data-dir=chrome-9223 &`` from a skill recipe), which
+    has no owner once its shell exits. Runs from the housekeeping thread so it holds even for a
+    gateway whose profiles never call ``browser_exec``. ``tools/browser_scratch_reaper`` proves each
+    browser idle (no CDP controller, no live parent) before touching it.
+    """
+    from tools.browser_scratch_reaper import reap_scratch_chromium
+
+    try:
+        report = reap_scratch_chromium()
+    except Exception as exc:  # health: allow BLE001 -- housekeeping must never take the tick down
+        logger.debug("scratch browser reap failed: %s", exc)
+        return
+    if report.reaped_count or report.removed_dirs:
+        logger.info("Scratch browser reap: %d unused headless Chromium, %d profile dirs, %.0f MB",
+                    report.reaped_count, len(report.removed_dirs), report.freed_bytes / 1_048_576)
+
+
 def maybe_post_auto_prune_prompt(runner, loop) -> None:
     """One housekeeping tick: post the prompt to every served profile that has a home channel, a
     low disk and no decision yet. Cheap when nothing is due (two syscalls + a YAML read per

@@ -1017,6 +1017,36 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         return parse_telegram_message_id((metadata or {}).get("telegram_reply_to_message_id"))
 
     @staticmethod
+    def _is_private_chat_id(chat_id: Any) -> bool:
+        """True for a Bot API private-chat id (positive); groups, supergroups, channels are negative."""
+        try:
+            return int(str(chat_id).strip()) > 0
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _dm_topic_native_kwargs(
+        cls, chat_id: Any, thread_id: Optional[str], metadata: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Routing kwargs for a Telegram private-chat (DM) topic, or None when this is not one.
+
+        Bot API accepts a private-chat topic only through ``direct_messages_topic_id``; the same value
+        sent as ``message_thread_id`` comes back as "message thread not found" (#137568), which the old
+        send path turned into a lost reply. A DM-topic lane's thread id IS its native topic id whether
+        the topic was created by the client or by Bot API, so it is used when the metadata carries no
+        explicit native id. General (thread id "1") keeps the plain-chat routing.
+        """
+        if not cls._is_private_chat_id(chat_id):
+            return None
+        native_id = cls._metadata_direct_messages_topic_id(metadata)
+        if native_id is None:
+            thread = str(thread_id) if thread_id is not None else ""
+            native_id = thread if thread and thread != cls._GENERAL_TOPIC_THREAD_ID else None
+        if native_id is None:
+            return None
+        return {"message_thread_id": None, "direct_messages_topic_id": int(native_id)}
+
+    @staticmethod
     def _dm_topic_fallback(metadata: Optional[dict[str, Any]]) -> bool:
         """True for Hermes private-chat topic lanes (``telegram_dm_topic_reply_fallback``)."""
         return bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
@@ -1060,6 +1090,16 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         DM-topic id does not match the Hermes topic lane and can render the message in a different chat
         lane.
         """
+        # Private-chat (DM) topics route by ``message_thread_id``: Bot API accepts it for a
+        # client-created DM topic and echoes ``is_topic_message: true`` — that is the lane that
+        # renders INSIDE the topic. ``direct_messages_topic_id`` is accepted with a 200 too, but the
+        # returned message carries no thread and renders at the chat root ("All messages"), so it is
+        # only a last resort when no thread id resolves at all.
+        thread_message_id = cls._message_thread_id_for_send(thread_id)
+        if thread_message_id is None:
+            native_dm_topic = cls._dm_topic_native_kwargs(chat_id, thread_id, metadata)
+            if native_dm_topic is not None:
+                return native_dm_topic
         fallback = cls._dm_topic_fallback(metadata)
         if fallback and reply_to_mode != "off":
             if reply_to_message_id is None:
@@ -1070,15 +1110,14 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
                 # follow-ups) must stay in the active topic lane: prefer the Hermes topic thread id when it
                 # resolves (#87051). Routing via direct_messages_topic_id here sent these to a different
                 # lane than the topic the session runs in.
-                thread_message_id = cls._message_thread_id_for_send(thread_id)
                 if thread_message_id is not None:
                     return {"message_thread_id": thread_message_id}
                 return cls._direct_topic_kwargs(metadata) or {}
-        elif not fallback:
+        elif not fallback and thread_message_id is None:
             direct_kwargs = cls._direct_topic_kwargs(metadata)
             if direct_kwargs is not None:
                 return direct_kwargs
-        return {"message_thread_id": cls._message_thread_id_for_send(thread_id)}
+        return {"message_thread_id": thread_message_id}
 
     @classmethod
     def _direct_topic_kwargs(cls, metadata: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -3518,8 +3557,23 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
             except _NetErr as send_err:
                 # BadRequest subclasses NetworkError in PTB but is permanent; handle specific cases.
                 if _BadReq and isinstance(send_err, _BadReq):
-                    if self._is_thread_not_found_error(send_err) and effective_thread_id is not None:
-                        if private_dm_topic_send or (metadata and metadata.get("telegram_dm_topic_created_for_send")):
+                    if self._is_thread_not_found_error(send_err) and (
+                        effective_thread_id is not None or thread_kwargs.get("direct_messages_topic_id") is not None
+                    ):
+                        if metadata and metadata.get("telegram_dm_topic_created_for_send"):
+                            return SendResult(success=False, error=str(send_err), retryable=False)
+                        if effective_thread_id is None:
+                            # A native DM-topic id Bot API no longer resolves: the topic is gone. Deliver at the
+                            # chat root (the anchor points into the dead topic) instead of losing the reply,
+                            # and prune the binding so recovery stops steering inbound there (#95517).
+                            logger.warning(
+                                "[%s] DM topic %s not found, delivering at the chat root", self.name, thread_id)
+                            self._prune_stale_dm_topic_binding(chat_id, thread_id, metadata=metadata)
+                            used_thread_fallback = True
+                            reply_to_id = None
+                            thread_kwargs = {"message_thread_id": None}
+                            continue
+                        if private_dm_topic_send:
                             return SendResult(success=False, error=str(send_err), retryable=False)
                         # One-off "thread not found" flakes recover on immediate retry: same thread_id once.
                         if not retried_thread_not_found:
